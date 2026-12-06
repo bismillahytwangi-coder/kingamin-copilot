@@ -17,8 +17,9 @@ concurrency:
 jobs:
   build-android-apk:
     name: Build Android APK
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
+    # Pin runner image so SDK paths/tooling are predictable.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
 
     steps:
       - name: Checkout repository
@@ -35,28 +36,16 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      # Ubuntu GitHub runners already include Android SDK.
-      # Do not use setup-android here: its legacy "tools" package is unavailable.
-      - name: Configure preinstalled Android SDK
-        shell: bash
-        run: |
-          set -euo pipefail
-          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
-          if [ ! -d "$SDK_ROOT" ]; then
-            echo "::error::Android SDK tidak ditemukan di $SDK_ROOT"
-            exit 1
-          fi
-          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
-          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
-          echo "$SDK_ROOT/platform-tools" >> "$GITHUB_PATH"
-          if [ -d "$SDK_ROOT/cmdline-tools/latest/bin" ]; then
-            echo "$SDK_ROOT/cmdline-tools/latest/bin" >> "$GITHUB_PATH"
-          else
-            CMDLINE_BIN="$(find "$SDK_ROOT/cmdline-tools" -mindepth 2 -maxdepth 2 -type d -name bin -print -quit)"
-            if [ -n "$CMDLINE_BIN" ]; then echo "$CMDLINE_BIN" >> "$GITHUB_PATH"; fi
-          fi
-          command -v sdkmanager
-          sdkmanager --version
+      # Explicit packages prevent the action from requesting the removed legacy "tools" package.
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          cmdline-tools-version: 11076708
+          accept-android-sdk-licenses: true
+          packages: |
+            platform-tools
+            platforms;android-34
+            build-tools;34.0.0
 
       - name: Extract uploaded project ZIP
         shell: bash
@@ -93,17 +82,16 @@ jobs:
           fi
           node -e "const p=require('./package.json'); console.log('Project:',p.name||'(unnamed)'); console.log('Scripts:',p.scripts||{})"
 
-      - name: Install Android SDK packages
+      - name: Install Node dependencies
+        working-directory: ${{ env.PROJECT_DIR }}
         shell: bash
         run: |
           set -euo pipefail
-          yes | sdkmanager --licenses >/dev/null || true
-          sdkmanager "platform-tools" "platforms;android-34" "build-tools;34.0.0"
-
-      - name: Install Node dependencies
-        working-directory: ${{ env.PROJECT_DIR }}
-        run: |
-          if [ -f package-lock.json ]; then npm ci --no-audit --no-fund; else npm install --no-audit --no-fund; fi
+          if [ -f package-lock.json ]; then
+            npm ci --no-audit --no-fund
+          else
+            npm install --no-audit --no-fund
+          fi
 
       - name: Build web application
         working-directory: ${{ env.PROJECT_DIR }}
@@ -113,14 +101,17 @@ jobs:
           if node -e "process.exit(require('./package.json').scripts?.build ? 0 : 1)"; then
             npm run build
           else
-            echo "Tidak ada script build; menggunakan web output yang sudah ada."
+            echo "Tidak ada script build; memakai web output yang tersedia."
           fi
 
       - name: Add or reuse Capacitor Android platform
         working-directory: ${{ env.PROJECT_DIR }}
+        shell: bash
         run: |
           set -euo pipefail
-          if [ ! -d android ]; then npx cap add android; fi
+          if [ ! -d android ]; then
+            npx cap add android
+          fi
           npx cap sync android
 
       - name: Apply optional King Amin Android resources
@@ -153,6 +144,7 @@ jobs:
         working-directory: ${{ env.PROJECT_DIR }}
         shell: bash
         run: |
+          set -euo pipefail
           APK="android/app/build/outputs/apk/debug/app-debug.apk"
           test -s "$APK"
           ls -lh "$APK"
