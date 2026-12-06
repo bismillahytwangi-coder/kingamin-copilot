@@ -2,9 +2,7 @@ name: Build King Amin Co-Pilot APK
 
 on:
   push:
-    branches:
-      - main
-      - master
+    branches: [main, master]
   workflow_dispatch:
 
 permissions:
@@ -17,7 +15,6 @@ concurrency:
 jobs:
   build-android-apk:
     name: Build Android APK
-    # Pin runner image so SDK paths/tooling are predictable.
     runs-on: ubuntu-24.04
     timeout-minutes: 50
 
@@ -36,16 +33,13 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      # Explicit packages prevent the action from requesting the removed legacy "tools" package.
+      # IMPORTANT: packages must be comma-separated, not YAML multiline.
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
         with:
           cmdline-tools-version: 11076708
           accept-android-sdk-licenses: true
-          packages: |
-            platform-tools
-            platforms;android-34
-            build-tools;34.0.0
+          packages: platform-tools,platforms;android-34,build-tools;34.0.0
 
       - name: Extract uploaded project ZIP
         shell: bash
@@ -57,30 +51,31 @@ jobs:
             ls -la
             exit 1
           fi
+
           mkdir -p "$RUNNER_TEMP/kingamin-project"
           unzip -q "$ARCHIVE" -d "$RUNNER_TEMP/kingamin-project"
+
           PACKAGE_JSON="$(find "$RUNNER_TEMP/kingamin-project" -type f -name package.json -not -path '*/node_modules/*' -print -quit)"
           if [ -z "$PACKAGE_JSON" ]; then
-            echo "::error::package.json tidak ditemukan di dalam ZIP. ZIP harus berisi source project Capacitor."
+            echo "::error::package.json tidak ditemukan di dalam ZIP."
             find "$RUNNER_TEMP/kingamin-project" -maxdepth 4 -type f | head -150
             exit 1
           fi
+
           PROJECT_DIR="$(dirname "$PACKAGE_JSON")"
           echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
           echo "Project ditemukan: $PROJECT_DIR"
           ls -la "$PROJECT_DIR"
 
-      - name: Validate project files
+      - name: Validate Capacitor project
         working-directory: ${{ env.PROJECT_DIR }}
         shell: bash
         run: |
           set -euo pipefail
           test -f package.json
-          if [ ! -f capacitor.config.json ] && [ ! -f capacitor.config.ts ] && [ ! -f capacitor.config.js ]; then
-            echo "::error::Konfigurasi Capacitor tidak ditemukan di $PWD"
-            exit 1
-          fi
-          node -e "const p=require('./package.json'); console.log('Project:',p.name||'(unnamed)'); console.log('Scripts:',p.scripts||{})"
+          test -f capacitor.config.json -o -f capacitor.config.ts -o -f capacitor.config.js
+          test -f www/index.html
+          node -e "const p=require('./package.json'); console.log('Project:',p.name); console.log('Dependencies:',p.dependencies)"
 
       - name: Install Node dependencies
         working-directory: ${{ env.PROJECT_DIR }}
@@ -100,11 +95,10 @@ jobs:
           set -euo pipefail
           if node -e "process.exit(require('./package.json').scripts?.build ? 0 : 1)"; then
             npm run build
-          else
-            echo "Tidak ada script build; memakai web output yang tersedia."
           fi
+          test -f www/index.html
 
-      - name: Add or reuse Capacitor Android platform
+      - name: Generate Capacitor Android project
         working-directory: ${{ env.PROJECT_DIR }}
         shell: bash
         run: |
@@ -114,23 +108,78 @@ jobs:
           fi
           npx cap sync android
 
-      - name: Apply optional King Amin Android resources
+      - name: Apply King Amin app icons
         working-directory: ${{ env.PROJECT_DIR }}
         shell: bash
         run: |
           set -euo pipefail
-          if [ -d android-res ]; then
-            mkdir -p android/app/src/main/res/drawable android/app/src/main/res/values
-            for dir in android-res/mipmap-*; do
-              [ -d "$dir" ] && cp -R "$dir" android/app/src/main/res/
-            done
-            [ ! -d android-res/drawable ] || cp -R android-res/drawable/. android/app/src/main/res/drawable/
-            [ ! -f android-res/values/ic_launcher_background.xml ] || cp android-res/values/ic_launcher_background.xml android/app/src/main/res/values/
-            [ ! -f android-res/AndroidManifest.xml ] || cp android-res/AndroidManifest.xml android/app/src/main/AndroidManifest.xml
-            npx cap sync android
-          else
-            echo "android-res tidak ada; menggunakan resource bawaan project."
+          RES="android/app/src/main/res"
+          mkdir -p "$RES"
+          for dir in android-res/mipmap-*; do
+            if [ -d "$dir" ]; then
+              cp -R "$dir" "$RES/"
+            fi
+          done
+          if [ -d android-res/drawable ]; then
+            mkdir -p "$RES/drawable"
+            cp -R android-res/drawable/. "$RES/drawable/"
           fi
+          if [ -f android-res/values/ic_launcher_background.xml ]; then
+            mkdir -p "$RES/values"
+            cp android-res/values/ic_launcher_background.xml "$RES/values/"
+          fi
+
+      - name: Add required Android permissions safely
+        working-directory: ${{ env.PROJECT_DIR }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          manifest = Path("android/app/src/main/AndroidManifest.xml")
+          ET.register_namespace("android", "http://schemas.android.com/apk/res/android")
+          android = "{http://schemas.android.com/apk/res/android}"
+          tree = ET.parse(manifest)
+          root = tree.getroot()
+
+          permissions = [
+              ("android.permission.CAMERA", None),
+              ("android.permission.READ_EXTERNAL_STORAGE", "32"),
+              ("android.permission.WRITE_EXTERNAL_STORAGE", "29"),
+              ("android.permission.READ_MEDIA_IMAGES", None),
+          ]
+          existing = {
+              node.get(android + "name")
+              for node in root.findall("uses-permission")
+          }
+          for name, max_sdk in permissions:
+              if name not in existing:
+                  node = ET.Element("uses-permission", {android + "name": name})
+                  if max_sdk:
+                      node.set(android + "maxSdkVersion", max_sdk)
+                  root.insert(0, node)
+
+          features = [
+              "android.hardware.camera",
+              "android.hardware.camera.autofocus",
+          ]
+          existing_features = {
+              node.get(android + "name")
+              for node in root.findall("uses-feature")
+          }
+          for name in features:
+              if name not in existing_features:
+                  root.insert(0, ET.Element(
+                      "uses-feature",
+                      {android + "name": name, android + "required": "false"}
+                  ))
+
+          tree.write(manifest, encoding="utf-8", xml_declaration=True)
+          print("Manifest updated without replacing Capacitor's generated application/theme/provider.")
+          PY
+          npx cap sync android
 
       - name: Build debug APK
         working-directory: ${{ env.PROJECT_DIR }}/android
