@@ -18,18 +18,11 @@ jobs:
   build-android-apk:
     name: Build Android APK
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
-
-      - name: Validate project files
-        run: |
-          test -f package.json || { echo "ERROR: package.json tidak ditemukan di root repository."; exit 1; }
-          test -f capacitor.config.json || { echo "ERROR: capacitor.config.json tidak ditemukan di root repository."; exit 1; }
-          test -f www/index.html || { echo "ERROR: www/index.html tidak ditemukan. Upload folder www/ dari proyek."; exit 1; }
-          test -d android-res || { echo "ERROR: folder android-res tidak ditemukan."; exit 1; }
 
       - name: Set up Node.js
         uses: actions/setup-node@v4
@@ -45,34 +38,91 @@ jobs:
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
 
+      - name: Extract uploaded project ZIP
+        shell: bash
+        run: |
+          set -euo pipefail
+          ARCHIVE="King-Amin-CoPilot-APK-Project.zip"
+          if [ ! -f "$ARCHIVE" ]; then
+            echo "::error::File $ARCHIVE tidak ditemukan di root repository."
+            ls -la
+            exit 1
+          fi
+
+          mkdir -p "$RUNNER_TEMP/kingamin-project"
+          unzip -q "$ARCHIVE" -d "$RUNNER_TEMP/kingamin-project"
+
+          PACKAGE_JSON="$(find "$RUNNER_TEMP/kingamin-project" -type f -name package.json -not -path '*/node_modules/*' -print -quit)"
+          if [ -z "$PACKAGE_JSON" ]; then
+            echo "::error::package.json tidak ditemukan di dalam ZIP. Pastikan ZIP berisi source project Capacitor."
+            find "$RUNNER_TEMP/kingamin-project" -maxdepth 3 -type f | head -100
+            exit 1
+          fi
+
+          PROJECT_DIR="$(dirname "$PACKAGE_JSON")"
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+          echo "Project ditemukan: $PROJECT_DIR"
+          ls -la "$PROJECT_DIR"
+
+      - name: Validate Android project
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -f package.json
+          test -f capacitor.config.json -o -f capacitor.config.ts -o -f capacitor.config.js || {
+            echo "::error::Konfigurasi Capacitor tidak ditemukan."
+            exit 1
+          }
+          if [ ! -d www ] && [ ! -d dist ] && [ ! -d build ]; then
+            echo "::error::Folder web output (www, dist, atau build) tidak ditemukan."
+            exit 1
+          fi
+
       - name: Install Android SDK packages
         run: sdkmanager "platform-tools" "platforms;android-34" "build-tools;34.0.0"
 
       - name: Install Node dependencies
         run: npm install --no-audit --no-fund
 
-      - name: Add Capacitor Android platform
-        run: npx cap add android
-
-      - name: Apply King Amin app icons and Android manifest
+      - name: Build web application
         run: |
-          mkdir -p android/app/src/main/res/drawable android/app/src/main/res/values
-          cp -R android-res/mipmap-* android/app/src/main/res/
-          cp -R android-res/drawable/. android/app/src/main/res/drawable/
-          cp android-res/values/ic_launcher_background.xml android/app/src/main/res/values/
-          cp android-res/AndroidManifest.xml android/app/src/main/AndroidManifest.xml
+          node -e "const p=require('./package.json'); console.log('Build script:', p.scripts?.build || '(none)')"
+          if node -e "process.exit(require('./package.json').scripts?.build ? 0 : 1)"; then
+            npm run build
+          fi
+
+      - name: Add or reuse Capacitor Android platform
+        run: |
+          if [ ! -d android ]; then
+            npx cap add android
+          fi
           npx cap sync android
 
+      - name: Apply optional King Amin Android resources
+        run: |
+          if [ -d android-res ]; then
+            mkdir -p android/app/src/main/res/drawable android/app/src/main/res/values
+            for dir in android-res/mipmap-*; do
+              [ -d "$dir" ] && cp -R "$dir" android/app/src/main/res/
+            done
+            [ ! -d android-res/drawable ] || cp -R android-res/drawable/. android/app/src/main/res/drawable/
+            [ ! -f android-res/values/ic_launcher_background.xml ] || cp android-res/values/ic_launcher_background.xml android/app/src/main/res/values/
+            [ ! -f android-res/AndroidManifest.xml ] || cp android-res/AndroidManifest.xml android/app/src/main/AndroidManifest.xml
+            npx cap sync android
+          else
+            echo "android-res tidak ada; menggunakan resource bawaan project."
+          fi
+
       - name: Build debug APK
-        working-directory: android
+        working-directory: ${{ env.PROJECT_DIR }}/android
         run: |
           chmod +x gradlew
-          ./gradlew --no-daemon assembleDebug
+          ./gradlew --no-daemon --stacktrace assembleDebug
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: King-Amin-CoPilot-debug-apk
-          path: android/app/build/outputs/apk/debug/app-debug.apk
+          path: ${{ env.PROJECT_DIR }}/android/app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
           retention-days: 14
