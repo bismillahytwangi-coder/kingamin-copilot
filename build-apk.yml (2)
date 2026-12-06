@@ -1,0 +1,78 @@
+name: Build King Amin Co-Pilot APK
+
+on:
+  push:
+    branches:
+      - main
+      - master
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: kingamin-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-android-apk:
+    name: Build Android APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate project files
+        run: |
+          test -f package.json || { echo "ERROR: package.json tidak ditemukan di root repository."; exit 1; }
+          test -f capacitor.config.json || { echo "ERROR: capacitor.config.json tidak ditemukan di root repository."; exit 1; }
+          test -f www/index.html || { echo "ERROR: www/index.html tidak ditemukan. Upload folder www/ dari proyek."; exit 1; }
+          test -d android-res || { echo "ERROR: folder android-res tidak ditemukan."; exit 1; }
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Set up Java JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK packages
+        run: sdkmanager "platform-tools" "platforms;android-34" "build-tools;34.0.0"
+
+      - name: Install Node dependencies
+        run: npm install --no-audit --no-fund
+
+      - name: Add Capacitor Android platform
+        run: npx cap add android
+
+      - name: Apply King Amin app icons and Android manifest
+        run: |
+          mkdir -p android/app/src/main/res/drawable android/app/src/main/res/values
+          cp -R android-res/mipmap-* android/app/src/main/res/
+          cp -R android-res/drawable/. android/app/src/main/res/drawable/
+          cp android-res/values/ic_launcher_background.xml android/app/src/main/res/values/
+          cp android-res/AndroidManifest.xml android/app/src/main/AndroidManifest.xml
+          npx cap sync android
+
+      - name: Build debug APK
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew --no-daemon assembleDebug
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: King-Amin-CoPilot-debug-apk
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 14
