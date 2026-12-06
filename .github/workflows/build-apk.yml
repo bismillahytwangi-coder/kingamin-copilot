@@ -18,7 +18,7 @@ jobs:
   build-android-apk:
     name: Build Android APK
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 45
 
     steps:
       - name: Checkout repository
@@ -35,8 +35,28 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
+      # Ubuntu GitHub runners already include Android SDK.
+      # Do not use setup-android here: its legacy "tools" package is unavailable.
+      - name: Configure preinstalled Android SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          if [ ! -d "$SDK_ROOT" ]; then
+            echo "::error::Android SDK tidak ditemukan di $SDK_ROOT"
+            exit 1
+          fi
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "$SDK_ROOT/platform-tools" >> "$GITHUB_PATH"
+          if [ -d "$SDK_ROOT/cmdline-tools/latest/bin" ]; then
+            echo "$SDK_ROOT/cmdline-tools/latest/bin" >> "$GITHUB_PATH"
+          else
+            CMDLINE_BIN="$(find "$SDK_ROOT/cmdline-tools" -mindepth 2 -maxdepth 2 -type d -name bin -print -quit)"
+            if [ -n "$CMDLINE_BIN" ]; then echo "$CMDLINE_BIN" >> "$GITHUB_PATH"; fi
+          fi
+          command -v sdkmanager
+          sdkmanager --version
 
       - name: Extract uploaded project ZIP
         shell: bash
@@ -48,58 +68,66 @@ jobs:
             ls -la
             exit 1
           fi
-
           mkdir -p "$RUNNER_TEMP/kingamin-project"
           unzip -q "$ARCHIVE" -d "$RUNNER_TEMP/kingamin-project"
-
           PACKAGE_JSON="$(find "$RUNNER_TEMP/kingamin-project" -type f -name package.json -not -path '*/node_modules/*' -print -quit)"
           if [ -z "$PACKAGE_JSON" ]; then
-            echo "::error::package.json tidak ditemukan di dalam ZIP. Pastikan ZIP berisi source project Capacitor."
-            find "$RUNNER_TEMP/kingamin-project" -maxdepth 3 -type f | head -100
+            echo "::error::package.json tidak ditemukan di dalam ZIP. ZIP harus berisi source project Capacitor."
+            find "$RUNNER_TEMP/kingamin-project" -maxdepth 4 -type f | head -150
             exit 1
           fi
-
           PROJECT_DIR="$(dirname "$PACKAGE_JSON")"
           echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
           echo "Project ditemukan: $PROJECT_DIR"
           ls -la "$PROJECT_DIR"
 
-      - name: Validate Android project
+      - name: Validate project files
+        working-directory: ${{ env.PROJECT_DIR }}
         shell: bash
         run: |
           set -euo pipefail
           test -f package.json
-          test -f capacitor.config.json -o -f capacitor.config.ts -o -f capacitor.config.js || {
-            echo "::error::Konfigurasi Capacitor tidak ditemukan."
-            exit 1
-          }
-          if [ ! -d www ] && [ ! -d dist ] && [ ! -d build ]; then
-            echo "::error::Folder web output (www, dist, atau build) tidak ditemukan."
+          if [ ! -f capacitor.config.json ] && [ ! -f capacitor.config.ts ] && [ ! -f capacitor.config.js ]; then
+            echo "::error::Konfigurasi Capacitor tidak ditemukan di $PWD"
             exit 1
           fi
+          node -e "const p=require('./package.json'); console.log('Project:',p.name||'(unnamed)'); console.log('Scripts:',p.scripts||{})"
 
       - name: Install Android SDK packages
-        run: sdkmanager "platform-tools" "platforms;android-34" "build-tools;34.0.0"
+        shell: bash
+        run: |
+          set -euo pipefail
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager "platform-tools" "platforms;android-34" "build-tools;34.0.0"
 
       - name: Install Node dependencies
-        run: npm install --no-audit --no-fund
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
+          if [ -f package-lock.json ]; then npm ci --no-audit --no-fund; else npm install --no-audit --no-fund; fi
 
       - name: Build web application
+        working-directory: ${{ env.PROJECT_DIR }}
+        shell: bash
         run: |
-          node -e "const p=require('./package.json'); console.log('Build script:', p.scripts?.build || '(none)')"
+          set -euo pipefail
           if node -e "process.exit(require('./package.json').scripts?.build ? 0 : 1)"; then
             npm run build
+          else
+            echo "Tidak ada script build; menggunakan web output yang sudah ada."
           fi
 
       - name: Add or reuse Capacitor Android platform
+        working-directory: ${{ env.PROJECT_DIR }}
         run: |
-          if [ ! -d android ]; then
-            npx cap add android
-          fi
+          set -euo pipefail
+          if [ ! -d android ]; then npx cap add android; fi
           npx cap sync android
 
       - name: Apply optional King Amin Android resources
+        working-directory: ${{ env.PROJECT_DIR }}
+        shell: bash
         run: |
+          set -euo pipefail
           if [ -d android-res ]; then
             mkdir -p android/app/src/main/res/drawable android/app/src/main/res/values
             for dir in android-res/mipmap-*; do
@@ -115,9 +143,19 @@ jobs:
 
       - name: Build debug APK
         working-directory: ${{ env.PROJECT_DIR }}/android
+        shell: bash
         run: |
+          set -euo pipefail
           chmod +x gradlew
           ./gradlew --no-daemon --stacktrace assembleDebug
+
+      - name: Verify APK exists
+        working-directory: ${{ env.PROJECT_DIR }}
+        shell: bash
+        run: |
+          APK="android/app/build/outputs/apk/debug/app-debug.apk"
+          test -s "$APK"
+          ls -lh "$APK"
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
